@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSock
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import MODES, VOICES, editable_settings, save_settings, validate_settings, write_atomic
+from .config import MODES, editable_settings, save_settings, validate_settings, voices, write_atomic
 from .doctor import run_doctor
 from .engine import GESTURES, EngineError
 
@@ -234,7 +234,7 @@ def create_app(app, doctor: Callable[..., Awaitable[list]] = _run_doctor, allowe
                 raise ValueError("bad say")
             run = partial(app.say, text.strip())
         else:
-            if msg.get("voice") not in VOICES:
+            if msg.get("voice") not in voices(cfg.openai.tts_model):
                 raise ValueError("bad voice")
             run = partial(app.voice_sample, msg["voice"])
         if not app.ready():
@@ -289,7 +289,7 @@ def create_app(app, doctor: Callable[..., Awaitable[list]] = _run_doctor, allowe
 
     @api.get("/api/settings", dependencies=[Depends(guard)])
     def get_settings() -> dict:
-        return {"values": editable_settings(cfg), "voices": VOICES, "gestures": MANUAL_GESTURES, "key_hint": key_hint()}
+        return {"values": editable_settings(cfg), "voices": voices(cfg.openai.tts_model), "gestures": MANUAL_GESTURES, "key_hint": key_hint()}
 
     @api.post("/api/settings", dependencies=[Depends(guard)])
     async def post_settings(request: Request) -> dict:
@@ -297,6 +297,8 @@ def create_app(app, doctor: Callable[..., Awaitable[list]] = _run_doctor, allowe
             values = validate_settings(await _json(request))
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
+        if values.get("openai", {}).get("tts_voice", cfg.openai.tts_voice) not in voices(cfg.openai.tts_model):
+            raise HTTPException(400, f"openai.tts_voice: unknown voice for {cfg.openai.tts_model}")
         if phrases := values.get("conversation", {}).get("filler_phrases"):
             try:
                 await app.prepare_fillers(phrases)

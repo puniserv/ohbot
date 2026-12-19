@@ -6,9 +6,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from .audio import level
-from .config import Config
+from .config import Config, is_realtime
 from .engine import EngineError
-from .engine_chain import _mapped_errors
+from .engine_chain import ChainEngine, _mapped_errors
+from .events import EventBus
 from .robot import HEADNOD, OhbotDriver
 
 SKIPPED = "pominięto"
@@ -139,7 +140,8 @@ async def _checks(
         name = "Modele z config.toml"
         if "error" in api:
             return CheckResult(name, False, f"{SKIPPED}: lista modeli niedostępna", "Najpierw napraw poprzednie kroki.")
-        wanted = [c.stt_model, c.chat_model, c.tts_model, c.moderation_model]
+        # models.list() may not list realtime models; the "Głos (Realtime)" check covers that one
+        wanted = [c.stt_model, c.chat_model, *([] if is_realtime(c.tts_model) else [c.tts_model]), c.moderation_model]
         missing = [m for m in wanted if m not in api["ids"]]
         if missing:
             return CheckResult(name, False, "niedostępne: " + ", ".join(missing), "Zmień nazwy modeli w config.toml na dostępne dla tego klucza.")
@@ -163,6 +165,22 @@ async def _checks(
                 return CheckResult(name, False, "brak środków na koncie OpenAI", "Doładuj konto w platform.openai.com, sekcja Billing.")
             return CheckResult(name, False, f"zapytanie testowe nie przeszło ({e})", "Sprawdź model czatu w config.toml.")
         return CheckResult(name, True, "zapytanie testowe przeszło")
+
+    async def realtime_voice() -> CheckResult:
+        name = "Głos (Realtime)"
+        if "error" in api:
+            return CheckResult(name, False, f"{SKIPPED}: klucz lub połączenie nie działa", "Najpierw napraw poprzednie kroki.")
+        start = time.perf_counter()
+        try:
+            await ChainEngine(client, config, EventBus()).synthesize("Cześć, jestem Ohbot.", publish=False)
+        except EngineError as e:
+            detail = {
+                "moderated": "nie przeszło weryfikacji (model nie przeczytał tekstu dokładnie)",
+                "network": "brak połączenia z Realtime API",
+                "auth": "klucz odrzucony przez Realtime API",
+            }.get(e.kind, f"błąd ({e})")
+            return CheckResult(name, False, detail, "Sprawdź tts_model w config.toml albo wróć do gpt-4o-mini-tts.")
+        return CheckResult(name, True, f"{c.tts_model} mówi i czyta dokładnie ({time.perf_counter() - start:.1f} s)")
 
     async def mic_check() -> CheckResult:
         name = "Mikrofon"
@@ -229,6 +247,8 @@ async def _checks(
             await guarded("Modele z config.toml", models),
             await guarded("Środki na koncie", quota),
         ]
+        if is_realtime(c.tts_model):
+            results.append(await guarded("Głos (Realtime)", realtime_voice))
     results += [
         await guarded("Mikrofon", mic_check),
         await guarded("Głośnik", speaker_check),

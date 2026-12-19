@@ -8,7 +8,11 @@ stt_model = "gpt-transcribe"
 # Current small, cheap tier. gpt-6-luna is cheaper still if quality is enough.
 chat_model = "gpt-5.4-mini"
 # Only non-Realtime TTS left; Polish follows Whisper language list. Shutdown announced 2027-01-06.
+# Its successor: tts_model = "gpt-realtime-2.1-mini" (Realtime API; voices without fable, nova, onyx).
+# Audio plays only when the transcript of what the model said matches the moderated text (docs/specs/ohbot-realtime-tts).
 tts_model = "gpt-4o-mini-tts"
+# Realtime only: transcript vs text similarity (0.5-1.0); below it the reply is dropped, above it but inexact it is moderated.
+tts_min_similarity = 0.90
 # Docs recommend marin or cedar for best quality.
 tts_voice = "cedar"  # male; female: marin. Others: ash, onyx
 moderation_model = "omni-moderation-latest"

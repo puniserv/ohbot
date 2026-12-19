@@ -27,6 +27,8 @@ class OpenAIConfig:
     chat_model: str = "gpt-5.4-mini"
     tts_model: str = "gpt-4o-mini-tts"
     tts_voice: str = "marin"
+    # realtime TTS only: how close the transcript of the spoken audio must be to the moderated text
+    tts_min_similarity: float = 0.90
     moderation_model: str = "omni-moderation-latest"
     max_tokens: int = 200
     timeout_s: float = 10
@@ -184,6 +186,13 @@ def load_config(root: Path = ROOT, env: dict[str, str] | None = None) -> Config:
                     setattr(section, k, v)
     if cfg.conversation.mode not in MODES:
         raise ConfigError(f"config.toml: [conversation] mode = {cfg.conversation.mode!r}; dozwolone: {', '.join(MODES)}")
+    o = cfg.openai
+    if o.tts_voice not in voices(o.tts_model):
+        raise ConfigError(
+            f"config.toml: [openai] tts_voice = {o.tts_voice!r} nie działa z {o.tts_model}; dozwolone: {', '.join(voices(o.tts_model))}"
+        )
+    if not 0.5 <= o.tts_min_similarity <= 1.0:
+        raise ConfigError(f"config.toml: [openai] tts_min_similarity = {o.tts_min_similarity!r}; dozwolone 0.5..1.0")
     # .env first: the UI writes it, and an old OPENAI_API_KEY in the environment must not undo that on restart
     key = _read_dotenv(root / ".env").get("OPENAI_API_KEY") or env.get("OPENAI_API_KEY")
     cfg.api_key = key or None
@@ -191,6 +200,15 @@ def load_config(root: Path = ROOT, env: dict[str, str] | None = None) -> Config:
 
 
 VOICES = ("alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage", "shimmer", "verse")
+REALTIME_VOICES = tuple(v for v in VOICES if v not in ("fable", "nova", "onyx"))
+
+
+def is_realtime(tts_model: str) -> bool:
+    return tts_model.startswith("gpt-realtime")
+
+
+def voices(tts_model: str) -> tuple[str, ...]:
+    return REALTIME_VOICES if is_realtime(tts_model) else VOICES
 
 
 def _number(kind: type, lo: float, hi: float):

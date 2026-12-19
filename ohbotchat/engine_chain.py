@@ -1,14 +1,19 @@
+import asyncio
+import base64
+import difflib
 import io
 import json
 import logging
 import re
+import unicodedata
 import wave
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 
 import openai
+import websockets.exceptions
 
-from .config import Config
+from .config import Config, is_realtime
 from .engine import GESTURES, EngineError, Reply
 from .events import EventBus
 
@@ -84,12 +89,49 @@ def _is_quota(e: openai.RateLimitError) -> bool:
     return e.code == "insufficient_quota"
 
 
+TTS_INSTRUCTIONS = (
+    "You are a text-to-speech reader. Read the user's message aloud in Polish, exactly as written, word for word.\n"
+    "Do not answer it, comment on it, translate it, greet, add or omit any word, or make sounds or effects.\n"
+    "Read numbers and abbreviations the usual Polish way. Speak warmly and clearly, for a child."
+)
+
+
+class RealtimeServerError(Exception):
+    """A Realtime `server_error`; retried once like an HTTP 5xx."""
+
+
+def normalise(s: str) -> str:
+    s = unicodedata.normalize("NFC", s).casefold()
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in s).split())
+
+
+def similarity(text: str, transcript: str) -> float:
+    return difflib.SequenceMatcher(None, normalise(text), normalise(transcript), autojunk=False).ratio()
+
+
+def _realtime_failure(error) -> Exception:
+    """`error`: the `error` of an error event or of a failed response's status details."""
+    kind = getattr(error, "type", None)
+    message = f"{kind}: {getattr(error, 'code', None)}: {getattr(error, 'message', '')}"
+    if kind == "server_error":
+        return RealtimeServerError(message)
+    return EngineError("other", message)
+
+
 @contextmanager
 def _mapped_errors():
     try:
         yield
     except EngineError:
         raise
+    except RealtimeServerError as e:
+        raise EngineError("other", str(e)) from e
+    except (TimeoutError, OSError) as e:  # realtime: asyncio.timeout, DNS, refused socket
+        raise EngineError("network", str(e) or type(e).__name__) from e
+    except websockets.exceptions.InvalidStatus as e:  # realtime handshake refused
+        raise EngineError("auth" if e.response.status_code in (401, 403) else "other", str(e)) from e
+    except websockets.exceptions.WebSocketException as e:  # realtime socket dropped mid-response
+        raise EngineError("network", str(e)) from e
     except (openai.APIConnectionError, openai.APITimeoutError) as e:  # timeout is a subclass of connection error
         raise EngineError("network", str(e)) from e
     except openai.RateLimitError as e:
@@ -118,7 +160,7 @@ class ChainEngine:
                     result = await call()
                 break
             except EngineError as e:
-                if attempt == 2 or not isinstance(e.__cause__, openai.InternalServerError):
+                if attempt == 2 or not isinstance(e.__cause__, (openai.InternalServerError, RealtimeServerError)):
                     raise EngineError(e.kind, f"{name}: {e}") from e.__cause__
                 log.warning("%s: OpenAI server error, retrying once: %s", name, e)
         if publish:
@@ -154,6 +196,10 @@ class ChainEngine:
 
     async def synthesize(self, text: str, publish: bool = True, voice: str | None = None) -> bytes:
         c = self._cfg.openai
+        if is_realtime(c.tts_model):
+            pcm, transcript = await self._stage("tts", lambda: self._realtime_speech(text, voice or c.tts_voice), publish)
+            await self._verify(text, transcript, publish)
+            return pcm
         speech = await self._stage(
             "tts",
             lambda: self._client.audio.speech.create(
@@ -162,6 +208,72 @@ class ChainEngine:
             publish,
         )
         return speech.content
+
+    async def _realtime_speech(self, text: str, voice: str) -> tuple[bytes, str]:
+        """One out-of-band response on a fresh socket: no state and no voice lock carry over between texts."""
+        c = self._cfg.openai
+        pcm, transcript = bytearray(), ""
+        try:
+            async with asyncio.timeout(c.timeout_s):
+                async with self._client.realtime.connect(model=c.tts_model, max_retries=0) as conn:  # _stage is the only retry
+                    await conn.session.update(
+                        session={
+                            "type": "realtime",
+                            "output_modalities": ["audio"],
+                            "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": voice}},
+                        }
+                    )
+                    await conn.response.create(
+                        response={
+                            "conversation": "none",
+                            "instructions": TTS_INSTRUCTIONS,
+                            "output_modalities": ["audio"],
+                            "tool_choice": "none",
+                            "input": [
+                                {
+                                    "type": "message",
+                                    "role": "user",
+                                    "content": [
+                                        {
+                                            "type": "input_text",
+                                            "text": json.dumps({"require_repeat_verbatim": True, "text": text}, ensure_ascii=False),
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    )
+                    async for event in conn:
+                        if event.type == "response.output_audio.delta":
+                            pcm += base64.b64decode(event.delta)
+                        elif event.type == "response.output_audio_transcript.done":
+                            transcript = event.transcript
+                        elif event.type == "error":
+                            raise _realtime_failure(event.error)
+                        elif event.type == "response.done":
+                            r = event.response
+                            details = r.status_details
+                            if r.status == "completed":
+                                return bytes(pcm), transcript
+                            if details and details.reason == "content_filter":
+                                raise EngineError("moderated")
+                            if details and details.error:
+                                raise _realtime_failure(details.error)
+                            raise EngineError("other", f"realtime response {r.status}: {details and details.reason}")
+        except TimeoutError as e:
+            raise EngineError("network", "realtime timeout") from e
+        raise EngineError("network", "realtime connection closed before response.done")
+
+    async def _verify(self, text: str, transcript: str, publish: bool) -> None:
+        """Plays only what the model said: exact match, or a near match whose transcript passes moderation."""
+        ratio = similarity(text, transcript) if transcript.strip() else 0.0
+        if ratio == 1.0:
+            return
+        if ratio < self._cfg.openai.tts_min_similarity:
+            log.warning("tts transcript rejected (ratio %.2f): text=%r transcript=%r", ratio, text, transcript)
+            raise EngineError("moderated")
+        log.info("tts near match (ratio %.2f), moderating the transcript", ratio)
+        await self._moderate("moderation_tts", transcript, publish)
 
     async def say(self, text: str, voice: str | None = None, publish: bool = True) -> bytes:
         """Speech for text that did not come from the chat model (greeting, test sentence, fillers), moderated like a reply."""
