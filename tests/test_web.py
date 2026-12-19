@@ -652,3 +652,10 @@ def test_a_rejected_api_key_is_a_400_with_the_reason(client, app):
 def test_api_key_needs_same_origin(client, app, headers):
     assert client.post("/api/key", json={"key": "sk-" + "z" * 40}, headers=headers).status_code == 403
     assert app.keys == []
+
+
+def test_realtime_model_limits_the_voice_list_and_rejects_others(client, app):
+    app.config.openai.tts_model = "gpt-realtime-2.1-mini"
+    assert "nova" not in client.get("/api/settings").json()["voices"]
+    r = client.post("/api/settings", json={"openai": {"tts_voice": "nova"}}, headers=ORIGIN)
+    assert r.status_code == 400 and app.calls == []

@@ -214,7 +214,9 @@ class ChainEngine:
         c = self._cfg.openai
         pcm, transcript = bytearray(), ""
         try:
-            async with asyncio.timeout(c.timeout_s):
+            # ponytail: 3x budget, since audio may stream near real time and a 200-token reply is ~15-20 s of speech;
+            # tune after timing the stage on the robot
+            async with asyncio.timeout(c.timeout_s * 3):
                 async with self._client.realtime.connect(model=c.tts_model, max_retries=0) as conn:  # _stage is the only retry
                     await conn.session.update(
                         session={
@@ -270,7 +272,9 @@ class ChainEngine:
         if ratio == 1.0:
             return
         if ratio < self._cfg.openai.tts_min_similarity:
-            log.warning("tts transcript rejected (ratio %.2f): text=%r transcript=%r", ratio, text, transcript)
+            # replies often echo a child's name or details, so their content stays out of the default log
+            log.warning("tts transcript rejected (ratio %.2f, %d/%d chars)", ratio, len(text), len(transcript))
+            log.debug("tts rejected: text=%r transcript=%r", text, transcript)
             raise EngineError("moderated")
         log.info("tts near match (ratio %.2f), moderating the transcript", ratio)
         await self._moderate("moderation_tts", transcript, publish)
